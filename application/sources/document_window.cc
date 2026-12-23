@@ -1230,6 +1230,8 @@ void DocumentWindow::showKeyboardShortcuts()
         { tr(", / ."), tr("Rotate selected +/-1 deg") },
         { tr("[ / ]"), tr("Scale selected +/-1") },
         { tr("Arrow keys"), tr("Move selected") },
+        { tr("Ctrl+Wheel"), tr("Zoom canvas") },
+        { tr("Ctrl+Alt+Drag / Ctrl+Middle Drag / Ctrl+Arrow keys"), tr("Pan canvas") },
     };
 
     table->setRowCount(entries.size());

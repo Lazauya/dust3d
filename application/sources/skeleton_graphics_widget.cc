@@ -10,6 +10,7 @@
 #include <QGuiApplication>
 #include <QMatrix4x4>
 #include <QMenu>
+#include <QPainter>
 #include <QScrollBar>
 #include <QTimer>
 #include <QVector2D>
@@ -74,6 +75,95 @@ bool SkeletonSelection::operator==(const SkeletonSelection& other) const
     return m_nodeIds == other.m_nodeIds && m_edgeIds == other.m_edgeIds;
 }
 
+static const QPoint g_arrowTip(1, 1);
+static const int g_warpMargin = 32;
+static const int g_warpTimeoutMilliseconds = 500;
+
+SkeletonGraphicsDragPointer::SkeletonGraphicsDragPointer(QAbstractScrollArea* view)
+    : QWidget(view)
+    , m_view(view)
+{
+    setAttribute(Qt::WA_TransparentForMouseEvents);
+    setFixedSize(16, 22);
+    hide();
+}
+
+void SkeletonGraphicsDragPointer::press(const QPointF& globalPos)
+{
+    m_globalPos = globalPos;
+    m_warpClock.invalidate();
+}
+
+QPointF SkeletonGraphicsDragPointer::advance(const QPointF& globalPos)
+{
+    if (m_warpClock.isValid()) {
+        // Events queued before the warp still arrive with positions from the old place.
+        bool warpArrived = QLineF(globalPos, m_warpTo).length() < QLineF(globalPos, m_warpFrom).length();
+        if (warpArrived)
+            m_globalPos = m_warpTo;
+        if (warpArrived || m_warpClock.hasExpired(g_warpTimeoutMilliseconds))
+            m_warpClock.invalidate();
+    }
+    QPointF movement = globalPos - m_globalPos;
+    m_globalPos = globalPos;
+    return movement;
+}
+
+void SkeletonGraphicsDragPointer::holdAt(const QPointF& viewportPos)
+{
+    QPointF pointerPos = m_view->viewport()->mapFromGlobal(m_globalPos.toPoint());
+    if (isHidden()) {
+        if ((viewportPos - pointerPos).manhattanLength() < 1.0)
+            return;
+        m_view->setCursor(Qt::BlankCursor);
+        show();
+        raise();
+    }
+    move(m_view->viewport()->pos() + viewportPos.toPoint() - g_arrowTip);
+
+    QRect safeArea = m_view->viewport()->rect().adjusted(g_warpMargin, g_warpMargin, -g_warpMargin, -g_warpMargin);
+    if (!safeArea.contains(pointerPos.toPoint()) && !m_warpClock.isValid() && canWarp())
+        warpToCenter();
+}
+
+void SkeletonGraphicsDragPointer::release()
+{
+    if (isHidden())
+        return;
+    if (canWarp()) {
+        QRect viewportRect = m_view->viewport()->rect();
+        QPoint tip = pos() + g_arrowTip - m_view->viewport()->pos();
+        QCursor::setPos(m_view->viewport()->mapToGlobal(QPoint(qBound(viewportRect.left(), tip.x(), viewportRect.right()),
+            qBound(viewportRect.top(), tip.y(), viewportRect.bottom()))));
+    }
+    hide();
+}
+
+void SkeletonGraphicsDragPointer::warpToCenter()
+{
+    QPoint center = m_view->viewport()->mapToGlobal(m_view->viewport()->rect().center());
+    m_warpFrom = m_globalPos;
+    m_warpTo = center;
+    m_warpClock.start();
+    QCursor::setPos(center);
+}
+
+bool SkeletonGraphicsDragPointer::canWarp()
+{
+    // Qt emulates QCursor::setPos on Wayland with a false mouse event.
+    return !QGuiApplication::platformName().startsWith("wayland");
+}
+
+void SkeletonGraphicsDragPointer::paintEvent(QPaintEvent*)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(Qt::white, 1.2));
+    painter.setBrush(Qt::black);
+    painter.drawPolygon(QPolygonF({ { 1.0, 1.0 }, { 1.0, 16.5 }, { 4.7, 13.2 }, { 7.3, 19.2 },
+        { 9.9, 18.1 }, { 7.3, 12.2 }, { 12.3, 12.2 } }));
+}
+
 SkeletonGraphicsWidget::SkeletonGraphicsWidget(const Document* document)
     : m_document(document)
 {
@@ -90,12 +180,9 @@ SkeletonGraphicsWidget::SkeletonGraphicsWidget(const Document* document)
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
-    // the document's area, a little lighter than what is around it, with a line round it
     m_canvasItem = new QGraphicsRectItem();
     m_canvasItem->setBrush(QBrush(Theme::altDarkBackground.darker(125)));
-    QPen canvasPen(Theme::separator);
-    canvasPen.setCosmetic(true);
-    m_canvasItem->setPen(canvasPen);
+    m_canvasItem->setPen(Qt::NoPen);
     m_canvasItem->setAcceptedMouseButtons(Qt::NoButton);
     scene()->addItem(m_canvasItem);
 
@@ -127,6 +214,8 @@ SkeletonGraphicsWidget::SkeletonGraphicsWidget(const Document* document)
     scene()->addItem(m_sideOriginItem);
 
     scene()->setSceneRect(rect());
+
+    m_dragPointer = new SkeletonGraphicsDragPointer(this);
 
     setMouseTracking(true);
 
@@ -770,45 +859,160 @@ void SkeletonGraphicsWidget::setCanvasAreaVisible(bool visible)
     setBackgroundBrush(QBrush(visible ? QWidget::palette().color(QWidget::backgroundRole()) : Theme::darkBackground, Qt::SolidPattern));
 }
 
-void SkeletonGraphicsWidget::scheduleFitContentInView()
+QRectF SkeletonGraphicsWidget::expandedToPaneAspect(const QRectF& rect) const
 {
-    if (m_fitScheduled)
+    double paneAspect = (double)viewport()->width() / viewport()->height();
+    QRectF expanded(0.0, 0.0, std::max(rect.width(), rect.height() * paneAspect), std::max(rect.height(), rect.width() / paneAspect));
+    expanded.moveCenter(rect.center());
+    return expanded;
+}
+
+QRectF SkeletonGraphicsWidget::calculateCanvasArea() const
+{
+    QRectF area = expandedToPaneAspect(QRectF(QPointF(0.0, 0.0), m_canvasSize));
+    for (const auto& it : nodeItemMap) {
+        for (SkeletonGraphicsNodeItem* nodeItem : { it.second.first, it.second.second }) {
+            QRectF nodeRect(0.0, 0.0, nodeItem->radius() * 2.0, nodeItem->radius() * 2.0);
+            nodeRect.moveCenter(nodeItem->origin());
+            area = area.united(nodeRect);
+        }
+    }
+    return expandedToPaneAspect(area);
+}
+
+void SkeletonGraphicsWidget::scheduleCanvasAreaUpdate()
+{
+    if (m_canvasAreaUpdateScheduled)
         return;
-    m_fitScheduled = true;
+    m_canvasAreaUpdateScheduled = true;
     QTimer::singleShot(0, this, [this]() {
-        m_fitScheduled = false;
-        fitContentInView();
+        m_canvasAreaUpdateScheduled = false;
+        updateCanvasArea();
     });
 }
 
-void SkeletonGraphicsWidget::fitContentInView()
+void SkeletonGraphicsWidget::updateCanvasArea()
 {
-    // Everything in the document stays in sight: its own area, and every node, wherever it is.
-    // A node keeps its coordinates; the view is drawn back until it shows them all.
+    if (m_canvasSize.isEmpty() || viewport()->size().isEmpty())
+        return;
+    QRectF area = calculateCanvasArea();
+    m_canvasItem->setRect(area);
+    scene()->setSceneRect(area.adjusted(-4.0 * area.width(), -4.0 * area.height(), 4.0 * area.width(), 4.0 * area.height()));
+    bool stretchBackground = m_document->turnaround.isNull();
+    m_backgroundItem->setPos(stretchBackground ? area.topLeft() : QPointF());
+    m_backgroundItem->setTransform(stretchBackground
+            ? QTransform::fromScale(area.width() / m_canvasSize.width(), area.height() / m_canvasSize.height())
+            : QTransform());
+    applyView();
+}
+
+double SkeletonGraphicsWidget::fitScale(const QSizeF& size) const
+{
+    return std::min(viewport()->width() / size.width(), viewport()->height() / size.height());
+}
+
+void SkeletonGraphicsWidget::applyView()
+{
+    QRectF area = m_canvasItem->rect();
+    if (area.isEmpty() || viewport()->size().isEmpty())
+        return;
+    const double tolerance = 1e-9;
+    double wholeCanvasScale = fitScale(area.size());
+    double scale = fitScale(m_canvasSize) * m_viewZoom;
+    if (scale <= wholeCanvasScale * (1.0 + tolerance)) {
+        scale = wholeCanvasScale;
+        m_viewZoom = 0.0;
+    }
+    auto keepInside = [&](double center, double visible, double low, double high) {
+        if (visible >= (high - low) * (1.0 - tolerance))
+            return (low + high) * 0.5;
+        return qBound(low + visible * 0.5, center, high - visible * 0.5);
+    };
+    double halfWidth = viewport()->width() * 0.5;
+    double halfHeight = viewport()->height() * 0.5;
+    double centerX = keepInside(m_viewCenter.x() * m_canvasSize.width(), viewport()->width() / scale, area.left(), area.right());
+    double centerY = keepInside(m_viewCenter.y() * m_canvasSize.height(), viewport()->height() / scale, area.top(), area.bottom());
+    m_viewCenter = QPointF(centerX / m_canvasSize.width(), centerY / m_canvasSize.height());
+
+    // Scroll bars hold whole pixels only; without the fraction in the transform the view shakes as it zooms.
+    double scrollX = centerX * scale - halfWidth;
+    double scrollY = centerY * scale - halfHeight;
+    double wholeScrollX = std::floor(scrollX);
+    double wholeScrollY = std::floor(scrollY);
+    QTransform transform(scale, 0.0, 0.0, scale, wholeScrollX - scrollX, wholeScrollY - scrollY);
+    setTransform(transform);
+    // centerOn truncates towards zero.
+    QPointF target(wholeScrollX + std::copysign(0.25, wholeScrollX) + halfWidth,
+        wholeScrollY + std::copysign(0.25, wholeScrollY) + halfHeight);
+    centerOn(transform.inverted().map(target));
+}
+
+void SkeletonGraphicsWidget::zoomViewAt(const QPoint& viewportPos, double factor)
+{
+    if (m_canvasItem->rect().isEmpty())
+        return;
+    const double maxZoom = 32.0;
+    double documentScale = fitScale(m_canvasSize);
+    double scale = qBound(fitScale(m_canvasItem->rect().size()), transform().m11() * factor, documentScale * maxZoom);
+    QPointF fromCenter = QPointF(viewportPos) - QPointF(viewport()->width() * 0.5, viewport()->height() * 0.5);
+    QPointF center = mapToScene(viewportPos) - fromCenter / scale;
+    m_viewZoom = scale / documentScale;
+    m_viewCenter = QPointF(center.x() / m_canvasSize.width(), center.y() / m_canvasSize.height());
+    applyView();
+}
+
+void SkeletonGraphicsWidget::panViewBy(const QPointF& viewportDelta)
+{
     if (m_canvasSize.isEmpty())
         return;
-    QRectF canvas(QPointF(0.0, 0.0), m_canvasSize);
-    QRectF content = canvas;
-    for (const auto& it : nodeItemMap) {
-        const Document::Node* node = m_document->findNode(it.first);
-        if (nullptr == node)
-            continue;
-        float radius = sceneRadiusFromUnified(node->radius);
-        QPointF profiles[2] = {
-            scenePosFromUnified(QPointF(node->getX(m_rotated), node->getY(m_rotated))),
-            scenePosFromUnified(QPointF(node->getZ(m_rotated), node->getY(m_rotated)))
-        };
-        for (const auto& centre : profiles)
-            content = content.united(QRectF(centre.x() - radius, centre.y() - radius, radius * 2.0, radius * 2.0));
-    }
-    if (content == canvas) {
-        setTransform(QTransform());
-        centerOn(canvas.center());
-        return;
-    }
-    double margin = 0.02 * m_canvasSize.height();
-    content.adjust(-margin, -margin, margin, margin);
-    fitInView(content, Qt::KeepAspectRatio);
+    QPointF sceneDelta = viewportDelta / transform().m11();
+    m_viewCenter -= QPointF(sceneDelta.x() / m_canvasSize.width(), sceneDelta.y() / m_canvasSize.height());
+    applyView();
+}
+
+QPointF SkeletonGraphicsWidget::draggedItemOrigin() const
+{
+    if (nullptr != m_checkedOriginItem)
+        return m_checkedOriginItem->origin();
+    if (nullptr != m_hoveredNodeItem)
+        return m_hoveredNodeItem->origin();
+    return m_lastScenePos - m_dragOffset;
+}
+
+void SkeletonGraphicsWidget::beginMoveDrag(QMouseEvent* event)
+{
+    m_moveStarted = true;
+    m_moveHappened = false;
+    m_lastScenePos = mouseEventScenePos(event);
+    m_dragOffset = m_lastScenePos - draggedItemOrigin();
+    m_dragPointer->press(event->screenPos());
+}
+
+void SkeletonGraphicsWidget::followMoveDrag(const QPointF& scenePos)
+{
+    QPointF previousPos = viewportTransform().map(m_lastScenePos);
+    m_lastScenePos = scenePos;
+    m_lastScenePos = draggedItemOrigin() + m_dragOffset;
+    updateCanvasArea();
+
+    auto keepInside = [](double pos, double previous, double extent) {
+        const double margin = 32.0;
+        double low = std::min(margin, previous);
+        double high = std::max(extent - margin, previous);
+        return low < high ? qBound(low, pos, high) : pos;
+    };
+    QPointF viewPos = viewportTransform().map(m_lastScenePos);
+    QPointF insidePos(keepInside(viewPos.x(), previousPos.x(), viewport()->width()),
+        keepInside(viewPos.y(), previousPos.y(), viewport()->height()));
+    if (insidePos != viewPos)
+        panViewBy(insidePos - viewPos);
+    m_dragPointer->holdAt(viewportTransform().map(m_lastScenePos));
+}
+
+void SkeletonGraphicsWidget::resizeEvent(QResizeEvent* event)
+{
+    QGraphicsView::resizeEvent(event);
+    updateCanvasArea();
 }
 
 void SkeletonGraphicsWidget::updateTurnaround()
@@ -844,16 +1048,11 @@ void SkeletonGraphicsWidget::turnaroundImageReady()
     m_backgroundImage = m_turnaroundLoader->takeResultImage();
     if (m_backgroundImage && m_backgroundImage->width() > 0 && m_backgroundImage->height() > 0) {
         //qDebug() << "Fit turnaround finished with image size:" << backgroundImage->size();
-        // The document's area is as large as the turnaround fitted to the pane; the view is
-        // the whole pane, and the scene has room all round the document for what lies outside it.
         m_canvasSize = m_backgroundImage->size();
         setFixedSize(parentWidget()->size());
-        m_canvasItem->setRect(QRectF(QPointF(0.0, 0.0), m_canvasSize));
-        scene()->setSceneRect(QRectF(-4.0 * m_canvasSize.width(), -4.0 * m_canvasSize.height(),
-            9.0 * m_canvasSize.width(), 9.0 * m_canvasSize.height()));
         m_backgroundItem->setPixmap(QPixmap::fromImage(*m_backgroundImage));
         updateItems();
-        fitContentInView();
+        updateCanvasArea();
     } else {
         qDebug() << "Fit turnaround failed";
     }
@@ -911,6 +1110,11 @@ void SkeletonGraphicsWidget::editModeChanged()
 
 void SkeletonGraphicsWidget::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_dragStarted) {
+        mouseMove(event);
+        return;
+    }
+
     if (m_modelWidget && m_modelWidget->inputMouseMoveEventFromOtherWidget(event))
         return;
 
@@ -942,6 +1146,12 @@ void SkeletonGraphicsWidget::wheelEvent(QWheelEvent* event)
 
 void SkeletonGraphicsWidget::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (m_dragStarted && event->button() == m_panButton) {
+        m_dragStarted = false;
+        updateCursor();
+        return;
+    }
+
     if (m_modelWidget && m_modelWidget->inputMouseReleaseEventFromOtherWidget(event))
         return;
 
@@ -949,8 +1159,29 @@ void SkeletonGraphicsWidget::mouseReleaseEvent(QMouseEvent* event)
     mouseRelease(event);
 }
 
+bool SkeletonGraphicsWidget::beginPan(QMouseEvent* event)
+{
+    if (m_dragStarted || m_moveStarted || m_rangeSelectionStarted)
+        return false;
+    Qt::KeyboardModifiers modifiers = QGuiApplication::queryKeyboardModifiers();
+    bool controlPressed = modifiers.testFlag(Qt::ControlModifier);
+    bool altPressed = modifiers.testFlag(Qt::AltModifier);
+    bool middleDrag = event->button() == Qt::MiddleButton && controlPressed;
+    bool trackpadDrag = event->button() == Qt::LeftButton && controlPressed && altPressed;
+    if (!middleDrag && !trackpadDrag)
+        return false;
+    m_dragStarted = true;
+    m_panButton = event->button();
+    m_lastGlobalPos = event->screenPos().toPoint();
+    setCursor(Qt::ClosedHandCursor);
+    return true;
+}
+
 void SkeletonGraphicsWidget::mousePressEvent(QMouseEvent* event)
 {
+    if (beginPan(event))
+        return;
+
     if (m_modelWidget && m_modelWidget->inputMousePressEventFromOtherWidget(event))
         return;
 
@@ -965,6 +1196,8 @@ void SkeletonGraphicsWidget::mousePressEvent(QMouseEvent* event)
 
 void SkeletonGraphicsWidget::mouseDoubleClickEvent(QMouseEvent* event)
 {
+    if (beginPan(event))
+        return;
     QGraphicsView::mouseDoubleClickEvent(event);
     mouseDoubleClick(event);
 }
@@ -986,11 +1219,8 @@ void SkeletonGraphicsWidget::keyReleaseEvent(QKeyEvent* event)
 bool SkeletonGraphicsWidget::mouseMove(QMouseEvent* event)
 {
     if (m_dragStarted) {
-        QPoint currentGlobalPos = event->globalPos();
-        if (verticalScrollBar())
-            verticalScrollBar()->setValue(verticalScrollBar()->value() + m_lastGlobalPos.y() - currentGlobalPos.y());
-        if (horizontalScrollBar())
-            horizontalScrollBar()->setValue(horizontalScrollBar()->value() + m_lastGlobalPos.x() - currentGlobalPos.x());
+        QPoint currentGlobalPos = event->screenPos().toPoint();
+        panViewBy(currentGlobalPos - m_lastGlobalPos);
         m_lastGlobalPos = currentGlobalPos;
         return true;
     }
@@ -1006,7 +1236,7 @@ bool SkeletonGraphicsWidget::mouseMove(QMouseEvent* event)
         }
     }
 
-    if (Document::EditMode::Select == m_document->editMode || Document::EditMode::Add == m_document->editMode || Document::EditMode::Pick == m_document->editMode) {
+    if (!m_moveStarted && (Document::EditMode::Select == m_document->editMode || Document::EditMode::Add == m_document->editMode || Document::EditMode::Pick == m_document->editMode)) {
 
         //
         // > For overlapping nodes, you can make it a bit better by selecting the node center nearest the mouse, rather than simply checking against the wider circle.
@@ -1108,15 +1338,15 @@ bool SkeletonGraphicsWidget::mouseMove(QMouseEvent* event)
     if (Document::EditMode::Select == m_document->editMode) {
         if (m_moveStarted) {
             if (m_checkedOriginItem) {
-                QPointF mouseScenePos = mouseEventScenePos(event);
+                QPointF mouseScenePos = m_lastScenePos + m_dragPointer->advance(event->screenPos()) / transform().m11();
                 float byX = mouseScenePos.x() - m_lastScenePos.x();
                 float byY = mouseScenePos.y() - m_lastScenePos.y();
                 moveCheckedOrigin(byX, byY);
-                m_lastScenePos = mouseScenePos;
+                followMoveDrag(mouseScenePos);
                 m_moveHappened = true;
                 return true;
             } else if (hasSelection()) {
-                QPointF mouseScenePos = mouseEventScenePos(event);
+                QPointF mouseScenePos = m_lastScenePos + m_dragPointer->advance(event->screenPos()) / transform().m11();
                 float byX = mouseScenePos.x() - m_lastScenePos.x();
                 float byY = mouseScenePos.y() - m_lastScenePos.y();
                 if (QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ShiftModifier)) {
@@ -1146,10 +1376,11 @@ bool SkeletonGraphicsWidget::mouseMove(QMouseEvent* event)
                     }
                     if (!ikMoved)
                         rotateSelected(byX);
+                    m_lastScenePos = mouseScenePos;
                 } else {
                     moveSelected(byX, byY);
+                    followMoveDrag(mouseScenePos);
                 }
-                m_lastScenePos = mouseScenePos;
                 m_moveHappened = true;
                 return true;
             }
@@ -1411,6 +1642,21 @@ void SkeletonGraphicsWidget::scaleSelected(float delta)
 
 bool SkeletonGraphicsWidget::wheel(QWheelEvent* event)
 {
+    const int sameTurnMilliseconds = 150;
+    bool sameTurn = m_wheelClock.isValid() && m_wheelClock.elapsed() < sameTurnMilliseconds;
+    m_wheelClock.restart();
+    bool controlPressed = QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ControlModifier);
+    if (!sameTurn)
+        m_wheelTurnBeganPlain = !controlPressed;
+
+    if (controlPressed) {
+        if (m_wheelTurnBeganPlain && Document::EditMode::Select == m_document->editMode && hasSelection())
+            return true;
+        zoomViewAt(viewport()->mapFromGlobal(event->globalPosition().toPoint()),
+            std::pow(1.2, (double)event->angleDelta().y() / QWheelEvent::DefaultDeltasPerStep));
+        return true;
+    }
+
     float delta = 0;
     if (event->angleDelta().y() > 0)
         delta = 1;
@@ -1423,11 +1669,7 @@ bool SkeletonGraphicsWidget::wheel(QWheelEvent* event)
         }
     } else if (Document::EditMode::Select == m_document->editMode) {
         if (hasSelection()) {
-            if (QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ControlModifier)) {
-                scaleSelected(delta);
-            } else {
-                zoomSelected(delta);
-            }
+            zoomSelected(delta);
             emit groupOperationAdded();
             return true;
         } else if (m_hoveredNodeItem) {
@@ -1711,13 +1953,11 @@ void SkeletonGraphicsWidget::rotateAllMainProfileCounterclockwise90DegreeAlongOr
 bool SkeletonGraphicsWidget::mouseRelease(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton) {
-        bool processed = m_dragStarted || m_moveStarted || m_rangeSelectionStarted;
-        if (m_dragStarted) {
-            m_dragStarted = false;
-            updateCursor();
-        }
+        bool processed = m_moveStarted || m_rangeSelectionStarted;
         if (m_moveStarted) {
             m_moveStarted = false;
+            m_dragPointer->release();
+            updateCursor();
             m_lastRot = 0;
             if (m_moveHappened) {
                 emit groupOperationAdded();
@@ -1806,9 +2046,7 @@ bool SkeletonGraphicsWidget::mousePress(QMouseEvent* event)
             }
             if (m_checkedOriginItem) {
                 if (!m_moveStarted) {
-                    m_moveStarted = true;
-                    m_lastScenePos = mouseEventScenePos(event);
-                    m_moveHappened = false;
+                    beginMoveDrag(event);
                     processed = true;
                 }
             } else {
@@ -1831,9 +2069,7 @@ bool SkeletonGraphicsWidget::mousePress(QMouseEvent* event)
                     }
                     setActiveProfile(hoveredProfile);
                     if (hasSelection() && !m_moveStarted) {
-                        m_moveStarted = true;
-                        m_lastScenePos = mouseEventScenePos(event);
-                        m_moveHappened = false;
+                        beginMoveDrag(event);
                         processed = true;
                     }
                 }
@@ -2387,7 +2623,35 @@ void SkeletonGraphicsWidget::shortcutRoundEndOrNotSelectedPart()
 
 bool SkeletonGraphicsWidget::keyPress(QKeyEvent* event)
 {
-    return false;
+    // Left unhandled, these keys would scroll the view past the canvas.
+    double stepX = viewport()->width() * 0.1;
+    double stepY = viewport()->height() * 0.1;
+    bool controlPressed = event->modifiers().testFlag(Qt::ControlModifier);
+    switch (event->key()) {
+    case Qt::Key_Left:
+        if (controlPressed)
+            panViewBy(QPointF(stepX, 0.0));
+        return true;
+    case Qt::Key_Right:
+        if (controlPressed)
+            panViewBy(QPointF(-stepX, 0.0));
+        return true;
+    case Qt::Key_Up:
+        if (controlPressed)
+            panViewBy(QPointF(0.0, stepY));
+        return true;
+    case Qt::Key_Down:
+        if (controlPressed)
+            panViewBy(QPointF(0.0, -stepY));
+        return true;
+    case Qt::Key_PageUp:
+    case Qt::Key_PageDown:
+    case Qt::Key_Home:
+    case Qt::Key_End:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool SkeletonGraphicsWidget::keyRelease(QKeyEvent* event)
@@ -2419,15 +2683,6 @@ void SkeletonGraphicsWidget::nodeAdded(dust3d::Uuid nodeId)
         qDebug() << "New node added but node item already exist:" << nodeId;
         return;
     }
-    {
-        // a node outside the document's area (a loaded model larger than it): draw the view back
-        float radius = node->radius;
-        float aspect = m_canvasSize.height() > 0 ? m_canvasSize.width() / m_canvasSize.height() : 2.0f;
-        float x = node->getX(m_rotated), y = node->getY(m_rotated), z = node->getZ(m_rotated);
-        if (x - radius < 0.0f || z + radius > aspect || y - radius < 0.0f || y + radius > 1.0f
-            || z - radius < 0.0f || x + radius > aspect)
-            scheduleFitContentInView();
-    }
     SkeletonGraphicsNodeItem* mainProfileItem = new SkeletonGraphicsNodeItem(Document::Profile::Main);
     mainProfileItem->setRotated(m_rotated);
     SkeletonGraphicsNodeItem* sideProfileItem = new SkeletonGraphicsNodeItem(Document::Profile::Side);
@@ -2441,6 +2696,7 @@ void SkeletonGraphicsWidget::nodeAdded(dust3d::Uuid nodeId)
     scene()->addItem(mainProfileItem);
     scene()->addItem(sideProfileItem);
     nodeItemMap[nodeId] = std::make_pair(mainProfileItem, sideProfileItem);
+    scheduleCanvasAreaUpdate();
 
     if (nullptr == m_addFromNodeItem) {
         if (m_document->nodeAddProfile == Document::Profile::Side)
@@ -2573,6 +2829,7 @@ void SkeletonGraphicsWidget::nodeRemoved(dust3d::Uuid nodeId)
     }
     const auto nodeItems = nodeItemIt->second;
     nodeItemMap.erase(nodeItemIt);
+    scheduleCanvasAreaUpdate();
     removeItem(nodeItems.first);
     removeItem(nodeItems.second);
     delete nodeItems.first;
@@ -2609,6 +2866,7 @@ void SkeletonGraphicsWidget::nodeRadiusChanged(dust3d::Uuid nodeId)
     float sceneRadius = sceneRadiusFromUnified(node->radius);
     it->second.first->setRadius(sceneRadius);
     it->second.second->setRadius(sceneRadius);
+    scheduleCanvasAreaUpdate();
 }
 
 void SkeletonGraphicsWidget::nodeOriginChanged(dust3d::Uuid nodeId)
@@ -2629,6 +2887,7 @@ void SkeletonGraphicsWidget::nodeOriginChanged(dust3d::Uuid nodeId)
     it->second.first->setRotated(m_rotated);
     it->second.first->updateAppearance();
     it->second.second->setOrigin(sidePos);
+    scheduleCanvasAreaUpdate();
     it->second.second->setRotated(m_rotated);
     it->second.second->updateAppearance();
     for (auto edgeIt = node->edgeIds.begin(); edgeIt != node->edgeIds.end(); edgeIt++) {
@@ -3230,7 +3489,9 @@ void SkeletonGraphicsWidget::copy()
 void SkeletonGraphicsWidget::removeAllContent()
 {
     nodeItemMap.clear();
-    scheduleFitContentInView();
+    m_viewZoom = 0.0;
+    m_viewCenter = QPointF(0.5, 0.5);
+    scheduleCanvasAreaUpdate();
     edgeItemMap.clear();
     m_selection.clear();
     m_selectionBeforeLasso.clear();

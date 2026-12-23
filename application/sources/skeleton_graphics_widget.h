@@ -10,6 +10,7 @@
 #include "turnaround_loader.h"
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QElapsedTimer>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsView>
 #include <QKeyEvent>
@@ -49,6 +50,29 @@ public:
 private:
     std::set<dust3d::Uuid> m_nodeIds;
     std::set<dust3d::Uuid> m_edgeIds;
+};
+
+// Stands in for the mouse pointer while a drag moves the view, so the drag never runs out of screen.
+class SkeletonGraphicsDragPointer : public QWidget {
+public:
+    explicit SkeletonGraphicsDragPointer(QAbstractScrollArea* view);
+    void press(const QPointF& globalPos);
+    QPointF advance(const QPointF& globalPos);
+    void holdAt(const QPointF& viewportPos);
+    void release();
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+
+private:
+    static bool canWarp();
+    void warpToCenter();
+
+    QAbstractScrollArea* m_view = nullptr;
+    QPointF m_globalPos;
+    QPointF m_warpFrom;
+    QPointF m_warpTo;
+    QElapsedTimer m_warpClock;
 };
 
 class SkeletonGraphicsWidget : public QGraphicsView {
@@ -166,6 +190,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 public slots:
     void nodeAdded(dust3d::Uuid nodeId);
     void edgeAdded(dust3d::Uuid edgeId);
@@ -303,6 +328,18 @@ private:
     void rotateItems(const std::set<SkeletonGraphicsNodeItem*>& nodeItems, int degree, QVector2D center);
     void rotateAllSideProfile(int degree);
     bool isFloatEqual(float a, float b);
+    QRectF expandedToPaneAspect(const QRectF& rect) const;
+    QRectF calculateCanvasArea() const;
+    void scheduleCanvasAreaUpdate();
+    void updateCanvasArea();
+    double fitScale(const QSizeF& size) const;
+    void applyView();
+    void zoomViewAt(const QPoint& viewportPos, double factor);
+    void panViewBy(const QPointF& viewportDelta);
+    bool beginPan(QMouseEvent* event);
+    QPointF draggedItemOrigin() const;
+    void beginMoveDrag(QMouseEvent* event);
+    void followMoveDrag(const QPointF& scenePos);
 
 private:
     const Document* m_document = nullptr;
@@ -310,6 +347,7 @@ private:
     bool m_turnaroundChanged = false;
     TurnaroundLoader* m_turnaroundLoader = nullptr;
     bool m_dragStarted = false;
+    Qt::MouseButton m_panButton = Qt::NoButton;
     bool m_moveStarted = false;
     SkeletonGraphicsNodeItem* m_cursorNodeItem = nullptr;
     SkeletonGraphicsEdgeItem* m_cursorEdgeItem = nullptr;
@@ -338,13 +376,17 @@ private:
     bool m_rotated = false;
     bool m_nodeSelectionEnabled = true;
     QImage* m_backgroundImage = nullptr;
-    // The document's own area: the unified square of the front view beside that of the side
-    // view, in scene units. The view shows more than this when nodes lie outside it.
-    QGraphicsRectItem* m_canvasItem = nullptr;
     QSizeF m_canvasSize;
-    bool m_fitScheduled = false;
-    void scheduleFitContentInView();
-    void fitContentInView();
+    QGraphicsRectItem* m_canvasItem = nullptr;
+    bool m_canvasAreaUpdateScheduled = false;
+    // Relative to the document fitted to the pane; 0 shows the whole canvas.
+    double m_viewZoom = 0.0;
+    // As a fraction of m_canvasSize.
+    QPointF m_viewCenter = QPointF(0.5, 0.5);
+    SkeletonGraphicsDragPointer* m_dragPointer = nullptr;
+    QPointF m_dragOffset;
+    QElapsedTimer m_wheelClock;
+    bool m_wheelTurnBeganPlain = false;
     QVector3D m_ikMoveTarget;
     dust3d::Uuid m_ikMoveEndEffectorId;
     SkeletonSelection m_selection;
