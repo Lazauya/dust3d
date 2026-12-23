@@ -704,6 +704,23 @@ SOURCES += ../dust3d/uv/uv_map_packer.cc
 HEADERS += ../third_party/GuigueDevillers03/tri_tri_intersect.h
 SOURCES += ../third_party/GuigueDevillers03/tri_tri_intersect.c
 
+HEADERS += sources/wayland_pointer_lock.h
+SOURCES += sources/wayland_pointer_lock.cc
+unix:!macx:versionAtLeast(QT_VERSION, 6.5.0) {
+    WAYLAND_PROTOCOLS_DIR = $$system(pkg-config --variable=pkgdatadir wayland-protocols)
+    qtHaveModule(waylandclient):exists($$[QT_INSTALL_HEADERS]/QtGui/$$QT_VERSION/QtGui/qpa/qplatformwindow_p.h):!isEmpty(WAYLAND_PROTOCOLS_DIR) {
+        # The waylandclient module names this library, but Qt's qmake files don't define it.
+        QMAKE_LIBS_WAYLAND_CURSOR = -lwayland-cursor
+        QT += waylandclient gui-private
+        CONFIG += wayland-scanner
+        DEFINES += DUST3D_WAYLAND_POINTER_LOCK
+        WAYLANDCLIENTSOURCES += $$WAYLAND_PROTOCOLS_DIR/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+        WAYLANDCLIENTSOURCES += $$WAYLAND_PROTOCOLS_DIR/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+    } else {
+        warning("Building without Wayland pointer locking. It needs the Qt WaylandClient module, Qt private headers and wayland-protocols.")
+    }
+}
+
 win32 {
     LIBS += -luser32
     LIBS += -lopengl32

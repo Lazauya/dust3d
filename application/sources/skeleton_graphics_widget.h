@@ -8,6 +8,7 @@
 #include "skeleton_ik_mover.h"
 #include "theme.h"
 #include "turnaround_loader.h"
+#include "wayland_pointer_lock.h"
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QElapsedTimer>
@@ -67,8 +68,11 @@ protected:
 private:
     static bool canWarp();
     void warpToCenter();
+    void moveWhileLocked(const QPointF& movement);
 
     QAbstractScrollArea* m_view = nullptr;
+    WaylandPointerLock m_waylandLock;
+    QPointF m_lockedMovement;
     QPointF m_globalPos;
     QPointF m_warpFrom;
     QPointF m_warpTo;

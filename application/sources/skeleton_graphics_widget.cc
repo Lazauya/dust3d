@@ -82,6 +82,7 @@ static const int g_warpTimeoutMilliseconds = 500;
 SkeletonGraphicsDragPointer::SkeletonGraphicsDragPointer(QAbstractScrollArea* view)
     : QWidget(view)
     , m_view(view)
+    , m_waylandLock([this](const QPointF& movement) { moveWhileLocked(movement); })
 {
     setAttribute(Qt::WA_TransparentForMouseEvents);
     setFixedSize(16, 22);
@@ -91,6 +92,7 @@ SkeletonGraphicsDragPointer::SkeletonGraphicsDragPointer(QAbstractScrollArea* vi
 void SkeletonGraphicsDragPointer::press(const QPointF& globalPos)
 {
     m_globalPos = globalPos;
+    m_lockedMovement = QPointF();
     m_warpClock.invalidate();
 }
 
@@ -104,9 +106,19 @@ QPointF SkeletonGraphicsDragPointer::advance(const QPointF& globalPos)
         if (warpArrived || m_warpClock.hasExpired(g_warpTimeoutMilliseconds))
             m_warpClock.invalidate();
     }
-    QPointF movement = globalPos - m_globalPos;
+    QPointF movement = globalPos - m_globalPos + m_lockedMovement;
     m_globalPos = globalPos;
+    m_lockedMovement = QPointF();
     return movement;
+}
+
+void SkeletonGraphicsDragPointer::moveWhileLocked(const QPointF& movement)
+{
+    m_lockedMovement += movement;
+    QWidget* viewport = m_view->viewport();
+    QMouseEvent event(QEvent::MouseMove, viewport->mapFromGlobal(m_globalPos.toPoint()), m_globalPos,
+        Qt::NoButton, Qt::LeftButton, QGuiApplication::keyboardModifiers());
+    QCoreApplication::sendEvent(viewport, &event);
 }
 
 void SkeletonGraphicsDragPointer::holdAt(const QPointF& viewportPos)
@@ -118,6 +130,7 @@ void SkeletonGraphicsDragPointer::holdAt(const QPointF& viewportPos)
         m_view->setCursor(Qt::BlankCursor);
         show();
         raise();
+        m_waylandLock.lock(window()->windowHandle());
     }
     move(m_view->viewport()->pos() + viewportPos.toPoint() - g_arrowTip);
 
@@ -130,12 +143,12 @@ void SkeletonGraphicsDragPointer::release()
 {
     if (isHidden())
         return;
-    if (canWarp()) {
-        QRect viewportRect = m_view->viewport()->rect();
-        QPoint tip = pos() + g_arrowTip - m_view->viewport()->pos();
-        QCursor::setPos(m_view->viewport()->mapToGlobal(QPoint(qBound(viewportRect.left(), tip.x(), viewportRect.right()),
-            qBound(viewportRect.top(), tip.y(), viewportRect.bottom()))));
-    }
+    QWidget* viewport = m_view->viewport();
+    QPoint tip = pos() + g_arrowTip - viewport->pos();
+    tip = QPoint(qBound(0, tip.x(), viewport->width() - 1), qBound(0, tip.y(), viewport->height() - 1));
+    if (canWarp())
+        QCursor::setPos(viewport->mapToGlobal(tip));
+    m_waylandLock.unlockAt(window()->windowHandle(), viewport->mapTo(window(), tip));
     hide();
 }
 
